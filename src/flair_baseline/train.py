@@ -70,10 +70,40 @@ _DEFAULT_PARAMS = dict(
 )
 
 
+def encounter_folds(y: np.ndarray, groups: np.ndarray, nfold: int,
+                    seed: int = 0) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Stratified CV folds that never split an encounter across train / validation.
+
+    Daily tasks have many rows per stitched encounter. Row-level folds put rows of
+    the same stay on both sides, so the CV rewards memorizing the stay and HPO
+    picks deep, barely regularized trees that are overfit and miscalibrated out
+    of sample. Grouping by hospitalization_join_id keeps each stay in one fold.
+    """
+    from sklearn.model_selection import StratifiedGroupKFold
+
+    cv = StratifiedGroupKFold(n_splits=nfold, shuffle=True, random_state=seed)
+    return [(tr, va) for tr, va in cv.split(np.zeros(len(y)), y, groups)]
+
+
+def _sample_encounters(groups: np.ndarray, max_rows: int, seed: int = 0) -> np.ndarray:
+    """Sorted row indices of whole encounters, drawn until ~max_rows rows."""
+    rng = np.random.default_rng(seed)
+    uniq, inverse, counts = np.unique(groups, return_inverse=True, return_counts=True)
+    order = rng.permutation(len(uniq))
+    keep = order[: int(np.searchsorted(np.cumsum(counts[order]), max_rows, side="right"))]
+    if keep.size == 0:
+        keep = order[:1]
+    return np.flatnonzero(np.isin(inverse, keep))
+
+
 def tune_xgb(X_train: np.ndarray, y_train: np.ndarray, scale_pos_weight: float,
              n_trials: int = 30, max_tune_rows: int = 2_000_000,
-             base_margin: np.ndarray | None = None) -> dict:
+             base_margin: np.ndarray | None = None,
+             groups: np.ndarray | None = None) -> dict:
     """Optuna search → best XGBoost params (maximizing 5-fold CV AUROC).
+
+    Folds are grouped by ``groups`` (the stitched-encounter id per row) so no
+    stay is in both the training and the validation fold — see encounter_folds.
 
     Runs ``n_trials`` TPE-sampled trials; each scores via ``xgb.cv`` on the train
     rows only (no leakage into the report's test split). Returns the tuned param
@@ -94,21 +124,25 @@ def tune_xgb(X_train: np.ndarray, y_train: np.ndarray, scale_pos_weight: float,
     import optuna
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
+    if groups is None:
+        groups = np.arange(X_train.shape[0])          # one row per stay
+    groups = np.asarray(groups)
     if X_train.shape[0] > max_tune_rows:
-        rng = np.random.default_rng(0)
-        idx = np.sort(rng.choice(X_train.shape[0], size=max_tune_rows, replace=False))
-        X_tune, y_tune = X_train[idx], y_train[idx]
+        # Subsample WHOLE encounters, never rows of one.
+        idx = _sample_encounters(groups, max_tune_rows)
+        X_tune, y_tune, g_tune = X_train[idx], y_train[idx], groups[idx]
         margin_tune = None if base_margin is None else base_margin[idx]
     else:
-        X_tune, y_tune = X_train, y_train
+        X_tune, y_tune, g_tune = X_train, y_train, groups
         margin_tune = base_margin
     dtrain = xgb.DMatrix(X_tune, label=y_tune)
     if margin_tune is not None:
         dtrain.set_base_margin(np.asarray(margin_tune, dtype="float32"))
-    # Stratified CV needs ≥ nfold samples per class; cap folds for tiny/imbalanced tasks.
-    n_pos = int((y_tune == 1).sum())
-    n_neg = int((y_tune == 0).sum())
+    # Stratified CV needs ≥ nfold groups per class; cap folds for tiny/imbalanced tasks.
+    n_pos = len(np.unique(g_tune[y_tune == 1]))
+    n_neg = len(np.unique(g_tune[y_tune == 0]))
     nfold = max(2, min(5, n_pos, n_neg))
+    folds = encounter_folds(y_tune, g_tune, nfold)
 
     def objective(trial: "optuna.Trial") -> float:
         n_estimators = trial.suggest_int("n_estimators", 100, 600)
@@ -125,8 +159,8 @@ def tune_xgb(X_train: np.ndarray, y_train: np.ndarray, scale_pos_weight: float,
             "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 10.0, log=True),
             "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 10.0, log=True),
         }
-        cv = xgb.cv(params, dtrain, num_boost_round=n_estimators, nfold=nfold,
-                    stratified=True, metrics=("auc",), seed=0)
+        cv = xgb.cv(params, dtrain, num_boost_round=n_estimators, folds=folds,
+                    metrics=("auc",), seed=0)
         return float(cv["test-auc-mean"].max())
 
     study = optuna.create_study(direction="maximize",
@@ -204,7 +238,8 @@ def train_and_score(X: np.ndarray, prediction_ids: list[str],
                   base_booster.inplace_predict(X_full[train_mask], predict_type="margin"))
         if n_trials and n_trials > 0:
             best = tune_xgb(X_full[train_mask], y[train_mask], spw, n_trials=n_trials,
-                            base_margin=margin)
+                            base_margin=margin,
+                            groups=d[JOIN_ID].cast(pl.Utf8).to_numpy()[train_mask])
         else:
             best = dict(_DEFAULT_PARAMS)
         clf = xgb.XGBClassifier(

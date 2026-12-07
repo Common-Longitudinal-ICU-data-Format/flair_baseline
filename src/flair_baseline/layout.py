@@ -1,10 +1,11 @@
 """Site-prefixed, sensitivity-partitioned output layout.
 
-FLAIR owns the folders: `flair load-task` creates the PHI / non-PHI roots and the
-snapshot under one ``--out`` root, each prefixed with the site name (from the
-clif config ``site`` field). The baseline writes its own artifacts inside them:
+FLAIR owns the folders: `flair load-task` creates the PHI / non-PHI roots under
+the flair_config's ``output_directory``, each prefixed with the site name (the
+config's ``site``), and the snapshot at the config's ``snapshot_path`` (which can
+live anywhere at the site). The baseline writes its own artifacts inside them:
 
-  <site>_flair_v<version>/                 FLAIR snapshot (encounter_index.parquet, hashes.json)
+  <snapshot_path>/                          FLAIR snapshot (encounter_index.parquet, hashes.json)
   <site>_flair_phi/_shared/MEDS/            shared events (baseline)
   <site>_flair_phi/<task>/                  cohort.parquet (FLAIR); features.npz, preds_<kind>.parquet
   <site>_flair_non_phi_for_upload/<task>/   table1.json + strobe PNGs (FLAIR); codes.parquet,
@@ -31,7 +32,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from flair_benchmark.cohort.clif import site_slug
-from flair_benchmark.cohort.stitch import snapshot_name
 
 # --------------------------------------------------------------------------- #
 # model kinds — the one axis that separates a site's three answers
@@ -85,11 +85,6 @@ class SitePaths:
     @property
     def shared_root(self) -> Path:
         return self.out_root / f"{self.site}_flair_phi" / "_shared"
-
-    @property
-    def snapshot(self) -> Path:
-        """Where `flair load-task` (no --snapshot) leaves its encounter index."""
-        return self.out_root / snapshot_name(self.site)
 
     @property
     def meds_dir(self) -> Path:

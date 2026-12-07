@@ -19,6 +19,7 @@ logs/
 *.log
 
 # real site configs — scaffold one with `flair init-config --out config`
+flair_config*.yaml
 clif_config*.json
 
 # python / uv

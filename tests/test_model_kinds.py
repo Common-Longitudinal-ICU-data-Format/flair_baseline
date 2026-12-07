@@ -63,7 +63,6 @@ def test_outputs_live_in_flairs_folders(tmp_path):
     assert p.model(KIND_LOCAL).parts[-4] == "site_b_baseline_models"
     sp = SitePaths.make(tmp_path, "Site B")
     assert sp.meds_dir == tmp_path / "site_b_flair_phi" / "_shared" / "MEDS"
-    assert sp.snapshot.name.startswith("site_b_flair_v")
 
 
 def test_unknown_kind_is_rejected(tmp_path):
@@ -195,3 +194,34 @@ def test_tune_xgb_accepts_a_base_margin(tmp_path):
 
     best = tune_xgb(X[train], y, 1.0, n_trials=2, base_margin=margin)
     assert {"n_estimators", "max_depth", "learning_rate"} <= set(best)
+
+
+def test_hpo_folds_never_split_an_encounter():
+    """Daily tasks have many rows per stay: the HPO folds must keep each stitched
+    encounter entirely in train or entirely in validation (row-level folds leak)."""
+    from flair_baseline.train import _sample_encounters, encounter_folds
+
+    rng = np.random.default_rng(0)
+    groups = np.repeat([f"e{i}" for i in range(60)], rng.integers(1, 8, 60))
+    stay_label = {g: int(i % 4 == 0) for i, g in enumerate(dict.fromkeys(groups))}
+    y = np.array([stay_label[g] for g in groups])
+    folds = encounter_folds(y, groups, 5)
+    assert len(folds) == 5
+    for tr, va in folds:
+        assert not set(groups[tr]) & set(groups[va])
+        assert y[va].min() == 0 and y[va].max() == 1        # still stratified
+
+    idx = _sample_encounters(groups, max_rows=50)
+    kept = set(groups[idx])
+    assert len(idx) <= 50
+    for g in kept:                                          # whole encounters only
+        assert (groups[idx] == g).sum() == (groups == g).sum()
+
+
+def test_tune_xgb_runs_with_encounter_groups():
+    rng = np.random.default_rng(1)
+    groups = np.repeat(np.arange(80), 3)
+    y = np.repeat(rng.integers(0, 2, 80), 3)
+    X = rng.normal(size=(len(y), 4)) + y[:, None]
+    best = tune_xgb(X, y, 1.0, n_trials=2, groups=groups)
+    assert "max_depth" in best and "n_estimators" in best

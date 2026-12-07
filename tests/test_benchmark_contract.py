@@ -37,7 +37,7 @@ def test_flair_cli_has_the_commands_the_baseline_calls():
 
 
 @pytest.mark.parametrize("cmd,flags", [
-    ("load-task", ("--clif-config", "--out", "--snapshot")),
+    ("load-task", ("--flair-config", "--all")),
     ("build-report", ("--task", "--cohort", "--out")),
 ])
 def test_flair_cli_flags_the_baseline_passes(cmd, flags):
@@ -48,11 +48,47 @@ def test_flair_cli_flags_the_baseline_passes(cmd, flags):
 
 
 def test_init_config_template_is_readable(tmp_path):
-    """The default --clif-config is whatever `flair init-config` writes."""
-    from flair_benchmark.cohort.clif import read_clif_config
+    """The default --flair-config is whatever `flair init-config` writes."""
+    from flair_benchmark.cohort.clif import read_flair_config
     subprocess.run([FLAIR, "init-config", "--out", str(tmp_path)], check=True,
                    capture_output=True)
-    assert read_clif_config(str(tmp_path / "clif_config.json"))["site"]
+    cfg = read_flair_config(str(tmp_path / "flair_config.yaml"))
+    assert cfg["site"] and cfg["snapshot_path"] and cfg["use_snapshot"] is False
+
+
+def test_load_task_no_longer_takes_out_or_snapshot_flags():
+    """Output root and snapshot come from flair_config.yaml, not flags."""
+    out = subprocess.run([FLAIR, "load-task", "--help"], capture_output=True, text=True,
+                         check=True).stdout
+    assert "--snapshot" not in out and "--clif-config" not in out
+
+
+def test_build_cohorts_makes_one_load_task_call_for_all_tasks(monkeypatch, tmp_path):
+    """One call so FLAIR builds the snapshot once and keeps every task's hashes."""
+    import polars as pl
+    import yaml
+
+    import flair_baseline.cli as cli
+    from flair_baseline.layout import TaskPaths
+
+    cfg = tmp_path / "flair_config.yaml"
+    cfg.write_text(yaml.safe_dump({
+        "site": "s", "data_directory": "/x", "filetype": "parquet",
+        "timezone": "US/Eastern", "output_directory": str(tmp_path),
+        "use_snapshot": False, "snapshot_path": str(tmp_path / "snap")}))
+    calls = []
+
+    def fake_flair(*args):
+        calls.append(args)
+        for t in ("icu_readmission", "icu_daily_mortality"):
+            p = TaskPaths.make(str(tmp_path), "s", t)
+            p.cohort.parent.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame({"split": ["train", "test"]}).write_parquet(p.cohort)
+
+    monkeypatch.setattr(cli, "_flair", fake_flair)
+    cli._do_build_cohorts(str(cfg), str(tmp_path), ["icu_readmission", "icu_daily_mortality"])
+    assert calls == [("load-task", "icu_readmission", "icu_daily_mortality",
+                      "--flair-config", str(cfg))]
 
 
 # --------------------------------------------------------------------------- #

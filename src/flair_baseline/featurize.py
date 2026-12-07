@@ -1,8 +1,9 @@
 """Leak-free point-in-time featurizer (integerized, block-chunked, role-aware).
 
 Every feature summarizes the events of one (level-truncated) code in the same encounter
-(``hospitalization_join_id``) with ``time <= feature_cutoff_dttm`` (falling back to
-``prediction_dttm``) — the FLAIR leakage rule: inclusive at the cutoff, nothing after.
+(``hospitalization_join_id``) with ``time <= prediction_dttm`` — the FLAIR rule:
+prediction time is the data boundary; data at or before it may be used, nothing
+after it is read.
 *How* they are summarized depends on the code's **role**:
 
 * ``ROLE_STAT``   → four columns ``code::min|max|mean|median`` over ``numeric_value``.
@@ -27,6 +28,13 @@ the **unit is never a feature**:
 So every lactate draw feeds the same four columns regardless of unit (mmol/l vs mg/dl)
 or order type, and every vancomycin dose the same counter regardless of unit/action.
 The numeric/categorical split mirrors ``is_numeric_value`` in ``metadata/codes.parquet``.
+
+Deliberate choices (benchmark decision, not oversights):
+
+* **Labs: category + numeric value only.** Units are not part of the feature and
+  are not converted; a lab contributes whether it was measured and its values.
+* **Medications: every charted row counts.** The MAR action (given / held / not
+  given) is not filtered; a medication count is the number of charted rows.
 
 Scale: the event→prediction join is integerized (truncated codes and encounter blocks
 are factorized to uint32 first, so the ~100M-row join never carries strings), the event
@@ -79,11 +87,9 @@ ONEHOT_PREFIXES = ("RESP//device_category//", "RESP//mode_category//")
 # stores; load_counts refuses a mismatch rather than silently reading a stale shape.
 #   1 — count-only COO triplet
 #   2 — + per-role statistics block (srr/scc/svals) and role_by_cint
-#   3 — inclusive cutoff (time <= feature_cutoff_dttm); v2 caches used strict <
-CACHE_FORMAT = 3
-
-# FLAIR cohort column holding the last instant whose data may be used.
-CUTOFF_COL = "feature_cutoff_dttm"
+#   3 — inclusive boundary (time <= prediction time); v2 caches used strict <
+#   4 — prediction_dttm is the only boundary column; time_since_first point-in-time
+CACHE_FORMAT = 4
 
 
 def code_role(trunc: str) -> int:
@@ -197,15 +203,11 @@ def compute_counts(events, task_df: pl.DataFrame, n_chunks: int = 8,
     """
     ev = events if isinstance(events, pl.LazyFrame) else events.lazy()
 
-    # FLAIR carries the no-data-after instant as feature_cutoff_dttm (equal to
-    # prediction_dttm for every shipped task); a null or absent value falls back to
-    # prediction_dttm, mirroring flair_benchmark.features._scope.
-    cutoff = (pl.coalesce([pl.col(CUTOFF_COL), pl.col("prediction_dttm")])
-              if CUTOFF_COL in task_df.columns else pl.col("prediction_dttm"))
+    # prediction_dttm is the prediction time and the only data boundary (FLAIR):
+    # events at or before it are used, nothing after it.
     preds = (
         task_df.select("prediction_id", JOIN_ID,
-                       pl.col("prediction_dttm").cast(pl.Datetime("us")),
-                       cutoff.cast(pl.Datetime("us")).alias("cutoff_dttm"), "split")
+                       pl.col("prediction_dttm").cast(pl.Datetime("us")), "split")
         .with_row_index("r")
     )
     prediction_ids = preds["prediction_id"].to_list()
@@ -248,10 +250,9 @@ def compute_counts(events, task_df: pl.DataFrame, n_chunks: int = 8,
     ev_mat = ev_int.collect(engine="streaming")
 
     preds_int = (
-        preds.select("r", JOIN_ID, "prediction_dttm", "cutoff_dttm")
+        preds.select("r", JOIN_ID, "prediction_dttm")
         .join(blocks, on=JOIN_ID)
-        .select(pl.col("r").cast(pl.UInt32), "jint", "chunk", "prediction_dttm",
-                "cutoff_dttm")
+        .select(pl.col("r").cast(pl.UInt32), "jint", "chunk", "prediction_dttm")
     )
 
     # Aggregate one block-hash partition at a time → bounded peak memory.
@@ -263,7 +264,7 @@ def compute_counts(events, task_df: pl.DataFrame, n_chunks: int = 8,
         longk = (
             ev_mat.lazy().filter(pl.col("chunk") == k)
             .join(preds_int.lazy().filter(pl.col("chunk") == k), on="jint", how="inner")
-            .filter(pl.col("time") <= pl.col("cutoff_dttm"))   # inclusive, FLAIR leakage rule
+            .filter(pl.col("time") <= pl.col("prediction_dttm"))   # inclusive, FLAIR rule
             .select("r", "cint", "numeric_value", "is_stat")
             .collect(engine="streaming")
         )
@@ -312,17 +313,17 @@ def compute_counts(events, task_df: pl.DataFrame, n_chunks: int = 8,
     del r_parts, c_parts, n_parts, sr_parts, sc_parts, sv_parts
     gc.collect()
 
-    # Dense extra: hours from the encounter's first MEDS event to the prediction
-    # time. Uses ALL of the encounter's events (not the point-in-time-filtered set)
-    # — "first event" is the earliest record for that join_id. Per prediction row,
-    # in prediction_ids order, so it aligns to the matrix rows built downstream.
-    # Read off the materialized frame; ev_mat is pre-point-in-time and already
-    # inner-joined to the cohort, so this is the same set the old full rescan saw.
+    # Dense extra: hours from the encounter's first MEDS event AT OR BEFORE the
+    # prediction time to the prediction time (0 when there is none). Point-in-time
+    # without an exploded join: the earliest event at or before prediction_dttm is
+    # the encounter's earliest event whenever that one is at or before it, and
+    # otherwise there is no such event at all.
     first_t = ev_mat.group_by("jint").agg(pl.col("time").min().alias("t0"))
     time_since_first = (
         preds_int.join(first_t, on="jint", how="left")
         .with_columns(
-            ((pl.col("prediction_dttm") - pl.col("t0")).dt.total_seconds() / 3600.0)
+            pl.when(pl.col("t0") <= pl.col("prediction_dttm"))
+            .then((pl.col("prediction_dttm") - pl.col("t0")).dt.total_seconds() / 3600.0)
             .alias("tse")
         )
         .sort("r")["tse"].fill_null(0.0).to_numpy().astype("float32")

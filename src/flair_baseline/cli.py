@@ -2,34 +2,35 @@
 
 FLAIR first: every step FLAIR's own CLI covers is delegated to it (`flair load-task`
 for cohorts + table1, `flair build-report` for reports, `flair init-config` for the
-clif config), and FLAIR owns the output folders. The baseline adds only what FLAIR
+YAML flair_config), and FLAIR owns the output folders. The baseline adds only what FLAIR
 has no command for: the full CLIF→MEDS pull, featurization, the model, and kinds.
 
 Pipeline is split into stages you run in sequence (no per-task ETL re-runs):
 
-  flair-baseline build-cohorts   --clif-config clif.json --out .   # `flair load-task` per task
-  flair-baseline build-data      --clif-config clif.json --out .   # ONE shared MEDS (ETL once)
-  flair-baseline featurize       --clif-config clif.json --out .   # per-task features.npz + codes
-  flair-baseline local-training  --clif-config clif.json --out .   # fit one model per task (fixed vocab)
+  flair-baseline build-cohorts   --flair-config flair_config.yaml   # ONE `flair load-task` for all tasks
+  flair-baseline build-data      --flair-config flair_config.yaml   # ONE shared MEDS (ETL once)
+  flair-baseline featurize       --flair-config flair_config.yaml   # per-task features.npz + codes
+  flair-baseline local-training  --flair-config flair_config.yaml   # fit one model per task (fixed vocab)
   # — maintainer, once — regenerate the committed feature vocabulary —
-  flair-baseline build-vocab     --clif-config clif.json --out .
+  flair-baseline build-vocab     --flair-config flair_config.yaml
 
 `prepare` chains build-cohorts → build-data → featurize for a single from-scratch run.
 
-Three ways to get a number, one per model kind (see layout.KINDS). The source site
-(MIMIC) runs `local-training` only and ships its models folder; every other site can
-run all three and compare them on the same local 25% holdout:
+External sites run ONE model command: score the shipped MIMIC models, frozen, on
+their 25% holdout. They only need holdout features, so `prepare --holdout-only`
+skips three quarters of the ETL:
+
+  flair-baseline prepare             --flair-config … --holdout-only --pmc
+  flair-baseline external-validation --models-dir mimic_baseline_models … → report/external_validation/
+
+The source site (MIMIC) runs `local-training` to build the shipped models.
+
+EXPERIMENTAL (a later project; not part of the current external-site run):
+`local-training` and `transfer-learning` at an external site fit on the local train
+split, so they need full-cohort features (`prepare` without --holdout-only).
 
   flair-baseline local-training      …                                    → report/local/
   flair-baseline transfer-learning   --models-dir mimic_baseline_models … → report/transfer/
-  flair-baseline external-validation --models-dir mimic_baseline_models … → report/external_validation/
-
-`local-training` and `transfer-learning` fit on the local train split, so they need
-full-cohort features. A site that only wants `external-validation` can scope the whole
-data pull to the holdout and skip three quarters of the ETL:
-
-  flair-baseline build-data … --holdout-only
-  flair-baseline featurize  … --holdout-only
 
 The CLIF→MEDS ETL runs ONCE over the union of all task cohorts (each join_id expanded
 to its full stitched membership), written to `<site>_flair_phi/_shared/MEDS/`. Every
@@ -38,7 +39,7 @@ task featurizes off that shared store. The feature vocabulary is a fixed, commit
 space and bundles are interchangeable.
 
 Artifacts partition by sensitivity inside FLAIR's folders (see layout.py):
-  <site>_flair_v<version>/                 FLAIR snapshot (encounter index; pass via --snapshot)
+  <snapshot_path>/                         FLAIR snapshot (encounter index; set in flair_config.yaml)
   <site>_flair_phi/_shared/MEDS/           shared events (PHI, stays local)
   <site>_flair_phi/<task>/                 cohort.parquet, features.npz, preds_<kind>.parquet
   <site>_flair_non_phi_for_upload/<task>/  table1.json, strobe PNGs, codes.parquet, report/<kind>/
@@ -78,7 +79,9 @@ from flair_baseline.layout import (
 )
 from flair_baseline.train import train_and_score
 
-DEFAULT_CLIF_CONFIG = "config/clif_config.json"   # `flair init-config --out config`
+DEFAULT_FLAIR_CONFIG = "config/flair_config.yaml"   # `flair init-config --out config`
+_CFG_HELP = ("FLAIR site config (YAML): site, data_directory, filetype, timezone, "
+             "output_directory, use_snapshot, snapshot_path")
 DEFAULT_VOCAB = "vocab.json"
 JOIN_ID = "hospitalization_join_id"
 
@@ -142,27 +145,34 @@ def _report_auroc(report_dir: Path, mode: str) -> tuple[Optional[float], str]:
     return payload.get("auroc"), label
 
 
-def _site(clif_config: str) -> str:
-    from flair_benchmark.cohort.clif import read_clif_config
-    return read_clif_config(clif_config)["site"]
+def _cfg(flair_config: str) -> dict:
+    from flair_benchmark.cohort.clif import read_flair_config
+    return read_flair_config(flair_config)
 
 
-def _encounter_index(clif_config: str, out: str, snapshot: Optional[str]) -> pl.DataFrame:
+def _site(flair_config: str) -> str:
+    return _cfg(flair_config)["site"]
+
+
+def _out(flair_config: str) -> str:
+    """Output root = the config's output_directory (FLAIR writes there too)."""
+    return _cfg(flair_config)["output_directory"]
+
+
+def _encounter_index(flair_config: str) -> pl.DataFrame:
     """The encounter index `flair load-task` already wrote — read, never re-stitched.
 
-    load-task leaves it in ``--snapshot`` when given, else in
-    ``<out>/<site>_flair_v<version>/``.
+    It lives in the config's ``snapshot_path``.
     """
-    from flair_benchmark.cohort.clif import read_clif_config
     from flair_benchmark.cohort.stitch import load_or_build_encounter_index, use_snapshot
-    cfg = read_clif_config(clif_config)
-    snap = Path(snapshot) if snapshot else SitePaths.make(out, cfg["site"]).snapshot
+    cfg = _cfg(flair_config)
+    snap = Path(cfg["snapshot_path"])
     use_snapshot(snap, frozen=True)
     try:
         idx = load_or_build_encounter_index(cfg)
     except FileNotFoundError:
         typer.echo(f"no encounter index in {snap} — run `flair-baseline build-cohorts` "
-                   f"first (or pass the --snapshot it was built on)", err=True)
+                   f"first, or point snapshot_path at the snapshot it built", err=True)
         raise typer.Exit(1)
     typer.echo(f"[snapshot] {snap}: {idx[JOIN_ID].n_unique():,} encounter blocks "
                f"from {idx.height:,} hospitalizations")
@@ -241,14 +251,18 @@ def _features_for_fit(paths: TaskPaths, task_name: str, cohort: pl.DataFrame):
 # --------------------------------------------------------------------------- #
 # stage: build-cohorts
 # --------------------------------------------------------------------------- #
-def _do_build_cohorts(clif_config: str, out: str, tasks: list[str],
-                      snapshot: Optional[str]) -> None:
-    """`flair load-task` per task: cohort.parquet, table1.json, STROBE, snapshot."""
-    site = _site(clif_config)
-    for i, t in enumerate(tasks, 1):
-        typer.echo(f"━━ build-cohorts {t} ({i}/{len(tasks)}) ━━")
-        _flair("load-task", t, "--clif-config", clif_config, "--out", out,
-               *(["--snapshot", snapshot] if snapshot else []))
+def _do_build_cohorts(flair_config: str, out: str, tasks: list[str]) -> None:
+    """ONE `flair load-task` call for every task: cohort.parquet, table1.json, STROBE.
+
+    One call, not one per task: with `use_snapshot: no` FLAIR creates the snapshot
+    on the first task and reuses it for the rest, so hashes.json keeps every
+    task's reference hashes. A per-task loop would stop at task 2 (the snapshot
+    already exists) — FLAIR never deletes a snapshot.
+    """
+    site = _site(flair_config)
+    typer.echo(f"━━ build-cohorts {', '.join(tasks)} ━━")
+    _flair("load-task", *tasks, "--flair-config", flair_config)
+    for t in tasks:
         paths = TaskPaths.make(out, site, t)
         cohort = pl.read_parquet(paths.cohort)
         n_tr = cohort.filter(pl.col("split") == "train").height
@@ -260,17 +274,16 @@ def _do_build_cohorts(clif_config: str, out: str, tasks: list[str],
 # --------------------------------------------------------------------------- #
 # stage: build-data (ONE shared MEDS over the union of all cohorts)
 # --------------------------------------------------------------------------- #
-def _do_build_data(clif_config: str, elf_config: str, out: str, tasks: list[str],
-                   snapshot: Optional[str], holdout_only: bool,
+def _do_build_data(flair_config: str, elf_config: str, out: str, tasks: list[str],
+                   holdout_only: bool,
                    batch_size: Optional[int]) -> None:
-    from flair_benchmark.cohort.clif import read_clif_config
     from flair_benchmark.cohort.stitch import members_of_joins
     from flair_benchmark.features.extractors import build_shared_meds, load_elf_config
 
     # No CLI covers the full multi-domain pull (`flair fe-meds` is meds only), so
     # this stage uses FLAIR's library on the index load-task already froze.
-    idx = _encounter_index(clif_config, out, snapshot)
-    sp = SitePaths.make(out, _site(clif_config))
+    idx = _encounter_index(flair_config)
+    sp = SitePaths.make(out, _site(flair_config))
     sp.mkdirs()
 
     # Union every task cohort's join ids (test-split only at an inference site).
@@ -289,7 +302,7 @@ def _do_build_data(clif_config: str, elf_config: str, out: str, tasks: list[str]
     scope = "holdout" if holdout_only else "all"
     typer.echo(f"[build-data] {scope}: {len(join_ids_l):,} encounters → "
                f"{len(hosp_ids):,} member hospitalizations — ETL {mode}")
-    versions = build_shared_meds(read_clif_config(clif_config), elf_cfg, hosp_ids, idx,
+    versions = build_shared_meds(_cfg(flair_config), elf_cfg, hosp_ids, idx,
                                  str(sp.shared_root), batch_size=batch_size)
     sp.versions.write_text(json.dumps(versions, indent=2))
     typer.echo(f"[build-data] shared MEDS → {sp.meds_dir}")
@@ -298,7 +311,7 @@ def _do_build_data(clif_config: str, elf_config: str, out: str, tasks: list[str]
 # --------------------------------------------------------------------------- #
 # stage: featurize (per task, off the shared MEDS)
 # --------------------------------------------------------------------------- #
-def _do_featurize(clif_config: str, out: str, tasks: list[str], site: str,
+def _do_featurize(flair_config: str, out: str, tasks: list[str], site: str,
                   holdout_only: bool) -> None:
     from flair_benchmark.meds_etl import build_codes_table
 
@@ -378,23 +391,18 @@ def _report(paths: TaskPaths, task_name: str, preds: pl.DataFrame,
 # --------------------------------------------------------------------------- #
 @app.command("build-cohorts")
 def build_cohorts_cmd(
-    clif_config: str = typer.Option(DEFAULT_CLIF_CONFIG, "--clif-config"),
-    out: str = typer.Option(".", "--out"),
+    flair_config: str = typer.Option(DEFAULT_FLAIR_CONFIG, "--flair-config", help=_CFG_HELP),
     task: Optional[str] = typer.Option(None, "--task", help="Task name/prefix; default = every task"),
-    snapshot: Optional[str] = typer.Option(
-        None, "--snapshot",
-        help="FLAIR snapshot (<site>_flair_v<version>/) from an earlier run; optional, "
-             "omit on a first run"),
 ) -> None:
-    """`flair load-task` per task → cohort.parquet, table1.json, STROBE (FLAIR folders)."""
-    _do_build_cohorts(clif_config, out, _resolve_tasks(task), snapshot)
+    """One `flair load-task` for all tasks → cohort.parquet, table1.json, STROBE (FLAIR folders)."""
+    out = _out(flair_config)
+    _do_build_cohorts(flair_config, out, _resolve_tasks(task))
 
 
 @app.command("build-data")
 def build_data_cmd(
-    clif_config: str = typer.Option(DEFAULT_CLIF_CONFIG, "--clif-config"),
+    flair_config: str = typer.Option(DEFAULT_FLAIR_CONFIG, "--flair-config", help=_CFG_HELP),
     elf_config: str = typer.Option(DEFAULT_ELF_CONFIG, "--elf-config"),
-    out: str = typer.Option(".", "--out"),
     task: Optional[str] = typer.Option(None, "--task", help="Default = union of every task"),
     holdout_only: bool = typer.Option(False, "--holdout-only/--full-cohort",
                                       help="Pull ETL for the 25%% test split only (inference sites)"),
@@ -402,33 +410,29 @@ def build_data_cmd(
                              help="poor-man's-compute: batch the ETL for bounded RAM"),
     batch_size: int = typer.Option(4000, "--batch-size", hidden=True,
                                    help="encounters per ETL batch when --pmc"),
-    snapshot: Optional[str] = typer.Option(
-        None, "--snapshot",
-        help="FLAIR snapshot (<site>_flair_v<version>/) from an earlier run; optional, "
-             "omit on a first run"),
 ) -> None:
     """Build the ONE shared MEDS store (CLIF→MEDS ETL, run once) over all cohorts."""
-    _do_build_data(clif_config, elf_config, out, _resolve_tasks(task), snapshot,
+    out = _out(flair_config)
+    _do_build_data(flair_config, elf_config, out, _resolve_tasks(task),
                    holdout_only, batch_size if pmc else None)
 
 
 @app.command("featurize")
 def featurize_cmd(
-    clif_config: str = typer.Option(DEFAULT_CLIF_CONFIG, "--clif-config"),
-    out: str = typer.Option(".", "--out"),
+    flair_config: str = typer.Option(DEFAULT_FLAIR_CONFIG, "--flair-config", help=_CFG_HELP),
     task: Optional[str] = typer.Option(None, "--task", help="Task name/prefix; default = every task"),
     holdout_only: bool = typer.Option(False, "--holdout-only/--full-cohort",
                                       help="Featurize the 25%% test split only (inference sites)"),
 ) -> None:
     """Featurize each task off the shared MEDS → features.npz + codes.parquet."""
-    _do_featurize(clif_config, out, _resolve_tasks(task), _site(clif_config), holdout_only)
+    out = _out(flair_config)
+    _do_featurize(flair_config, out, _resolve_tasks(task), _site(flair_config), holdout_only)
 
 
 @app.command("local-training")
 @app.command("train", hidden=True)          # pre-kind name, kept so old scripts run
 def local_training_cmd(
-    clif_config: str = typer.Option(DEFAULT_CLIF_CONFIG, "--clif-config"),
-    out: str = typer.Option(".", "--out"),
+    flair_config: str = typer.Option(DEFAULT_FLAIR_CONFIG, "--flair-config", help=_CFG_HELP),
     task: Optional[str] = typer.Option(None, "--task", help="Task name/prefix; default = every task"),
     vocab: str = typer.Option(DEFAULT_VOCAB, "--vocab",
                               help="Committed fixed feature vocabulary (vocab.json)"),
@@ -436,10 +440,12 @@ def local_training_cmd(
     hpo: bool = typer.Option(True, "--hpo/--no-hpo"),
     hpo_trials: int = typer.Option(30, "--hpo-trials"),
 ) -> None:
-    """Fit XGBoost on THIS site's train split (fixed vocab) → models/<task>/local/."""
+    """Fit XGBoost on this site's train split → models/<task>/local/. MIMIC: builds the
+    shipped models. External sites: EXPERIMENTAL, not part of the current run."""
+    out = _out(flair_config)
     from flair_benchmark.tasks import get_task
 
-    site = _site(clif_config)
+    site = _site(flair_config)
     fixed_vocab, fixed_roles = _load_vocab(vocab)
     n_trials = hpo_trials if hpo else 0
     tasks = _resolve_tasks(task)
@@ -468,17 +474,18 @@ def local_training_cmd(
 def transfer_learning_cmd(
     models_dir: str = typer.Option(..., "--models-dir",
                                    help="A source site's models folder (e.g. mimic_baseline_models)"),
-    clif_config: str = typer.Option(DEFAULT_CLIF_CONFIG, "--clif-config"),
-    out: str = typer.Option(".", "--out"),
+    flair_config: str = typer.Option(DEFAULT_FLAIR_CONFIG, "--flair-config", help=_CFG_HELP),
     task: Optional[str] = typer.Option(None, "--task", help="Task name/prefix; default = every task"),
     report: bool = typer.Option(True, "--report/--no-report"),
     hpo: bool = typer.Option(True, "--hpo/--no-hpo"),
     hpo_trials: int = typer.Option(30, "--hpo-trials"),
 ) -> None:
-    """Continue training a shipped model on THIS site's train split → models/<task>/transfer/."""
+    """EXPERIMENTAL: continue training a shipped model on this site's train split →
+    models/<task>/transfer/. Not part of the current external-site run."""
+    out = _out(flair_config)
     from flair_benchmark.tasks import get_task
 
-    site = _site(clif_config)
+    site = _site(flair_config)
     models_root = Path(models_dir)
     n_trials = hpo_trials if hpo else 0
     tasks = _resolve_tasks(task)
@@ -520,15 +527,16 @@ def transfer_learning_cmd(
 @app.command("infer", hidden=True)          # pre-kind name, kept so old scripts run
 def external_validation_cmd(
     models_dir: str = typer.Option(..., "--models-dir"),
-    clif_config: str = typer.Option(DEFAULT_CLIF_CONFIG, "--clif-config"),
-    out: str = typer.Option(".", "--out"),
+    flair_config: str = typer.Option(DEFAULT_FLAIR_CONFIG, "--flair-config", help=_CFG_HELP),
     task: Optional[str] = typer.Option(None, "--task", help="Task name/prefix; default = every task"),
     report: bool = typer.Option(True, "--report/--no-report"),
 ) -> None:
-    """Score shipped models, frozen, on this site's 25% holdout → report/external_validation/."""
+    """External sites run this: score the shipped models, frozen, on this site's 25%
+    holdout → report/external_validation/."""
+    out = _out(flair_config)
     from flair_benchmark.tasks import get_task
 
-    site = _site(clif_config)
+    site = _site(flair_config)
     models_root = Path(models_dir)
     tasks = _resolve_tasks(task)
     for i, t in enumerate(tasks, 1):
@@ -570,13 +578,13 @@ def external_validation_cmd(
 
 @app.command("build-vocab")
 def build_vocab_cmd(
-    clif_config: str = typer.Option(DEFAULT_CLIF_CONFIG, "--clif-config"),
-    out: str = typer.Option(".", "--out"),
+    flair_config: str = typer.Option(DEFAULT_FLAIR_CONFIG, "--flair-config", help=_CFG_HELP),
     vocab_out: str = typer.Option(DEFAULT_VOCAB, "--vocab-out",
                                   help="Where to write the committed fixed vocabulary"),
 ) -> None:
     """Regenerate the fixed feature vocabulary from the shared MEDS (maintainer, once)."""
-    sp = SitePaths.make(out, _site(clif_config))
+    out = _out(flair_config)
+    sp = SitePaths.make(out, _site(flair_config))
     if not sp.has_meds():
         typer.echo(f"no shared MEDS at {sp.meds_dir} — run `flair-baseline build-data` first",
                    err=True)
@@ -596,27 +604,24 @@ def build_vocab_cmd(
 
 @app.command("prepare")
 def prepare_cmd(
-    clif_config: str = typer.Option(DEFAULT_CLIF_CONFIG, "--clif-config"),
+    flair_config: str = typer.Option(DEFAULT_FLAIR_CONFIG, "--flair-config", help=_CFG_HELP),
     elf_config: str = typer.Option(DEFAULT_ELF_CONFIG, "--elf-config"),
-    out: str = typer.Option(".", "--out"),
     task: Optional[str] = typer.Option(None, "--task"),
     holdout_only: bool = typer.Option(False, "--holdout-only/--full-cohort"),
     pmc: bool = typer.Option(False, "--pmc/--no-pmc", hidden=True),
     batch_size: int = typer.Option(4000, "--batch-size", hidden=True),
-    snapshot: Optional[str] = typer.Option(
-        None, "--snapshot",
-        help="FLAIR snapshot (<site>_flair_v<version>/) from an earlier run; optional, "
-             "omit on a first run"),
 ) -> None:
     """Convenience: build-cohorts → build-data → featurize in one go."""
+    out = _out(flair_config)
     tasks = _resolve_tasks(task)
-    _do_build_cohorts(clif_config, out, tasks, snapshot)
-    _do_build_data(clif_config, elf_config, out, tasks, snapshot, holdout_only,
+    _do_build_cohorts(flair_config, out, tasks)
+    _do_build_data(flair_config, elf_config, out, tasks, holdout_only,
                    batch_size if pmc else None)
-    _do_featurize(clif_config, out, tasks, _site(clif_config), holdout_only)
-    nxt = ("`flair-baseline external-validation --models-dir …` next" if holdout_only else
-           "`flair-baseline local-training`, `transfer-learning` or "
-           "`external-validation` next")
+    _do_featurize(flair_config, out, tasks, _site(flair_config), holdout_only)
+    nxt = ("`flair-baseline external-validation --models-dir mimic_baseline_models` next"
+           if holdout_only else
+           "`flair-baseline external-validation --models-dir mimic_baseline_models` next "
+           "(MIMIC owner: `./run_mimic_train.sh`)")
     typer.echo(f"[prepare] done — run {nxt}")
 
 
