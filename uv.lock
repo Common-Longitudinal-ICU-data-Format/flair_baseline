@@ -602,7 +602,7 @@ dependencies = [
     { name = "typer" },
 ]
 wheels = [
-    { filename = "flair_benchmark-0.0.1-py3-none-any.whl", hash = "sha256:f4dcf66e35da283d6d849aab0b85828eb1a4b08ab4258030c1d92e6049fb4769" },
+    { filename = "flair_benchmark-0.0.1-py3-none-any.whl", hash = "sha256:311d4729006ad78ca003c0b17194423baaccd7646acdfdce1c646f92770c9ac7" },
 ]
 
 [package.metadata]

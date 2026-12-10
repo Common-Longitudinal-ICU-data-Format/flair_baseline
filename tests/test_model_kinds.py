@@ -23,7 +23,7 @@ from flair_baseline.layout import (
     TaskPaths,
     resolve_shipped_model,
 )
-from flair_baseline.train import train_and_score, tune_xgb
+from flair_baseline.train import MAX_DEPTH_CAP, train_and_score, tune_xgb
 
 TASK = "extubation_failure_24h"
 LABEL = "label"
@@ -225,3 +225,31 @@ def test_tune_xgb_runs_with_encounter_groups():
     X = rng.normal(size=(len(y), 4)) + y[:, None]
     best = tune_xgb(X, y, 1.0, n_trials=2, groups=groups)
     assert "max_depth" in best and "n_estimators" in best
+
+
+def test_hpo_selects_on_log_loss_within_the_depth_cap(monkeypatch):
+    """HPO scores probabilities (log loss at the final round), not ranking alone,
+    and never searches past MAX_DEPTH_CAP or below min_child_weight 5."""
+    import flair_baseline.train as tr
+
+    seen = []
+    real_cv = tr.xgb.cv
+
+    def spy(params, dtrain, **kw):
+        seen.append((params, kw))
+        return real_cv(params, dtrain, **kw)
+
+    monkeypatch.setattr(tr.xgb, "cv", spy)
+    rng = np.random.default_rng(2)
+    groups = np.repeat(np.arange(80), 3)
+    y = np.repeat(rng.integers(0, 2, 80), 3)
+    X = rng.normal(size=(len(y), 4)) + y[:, None]
+    best = tune_xgb(X, y, 1.0, n_trials=6, groups=groups)
+
+    assert seen
+    for params, kw in seen:
+        assert params["eval_metric"] == "logloss"
+        assert tuple(kw["metrics"]) == ("logloss",)
+        assert 3 <= params["max_depth"] <= MAX_DEPTH_CAP
+        assert params["min_child_weight"] >= 5.0
+    assert best["max_depth"] <= MAX_DEPTH_CAP

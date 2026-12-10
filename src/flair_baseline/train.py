@@ -59,6 +59,11 @@ def _build_extras(d: pl.DataFrame, time_since_first: np.ndarray | None
         return None, []
     return np.column_stack(cols), names
 
+# Deepest tree HPO may pick. Daily tasks repeat a stay up to 30 times; with depth
+# up to 10 the search chose 8–10 and the models memorized training stays
+# (train AUROC 0.99) and underpredicted on new ones.
+MAX_DEPTH_CAP = 6
+
 # Fixed XGBoost params used by both HPO trials and the final fit (only the
 # search-space params below are tuned).
 _FIXED_PARAMS = dict(tree_method="hist", random_state=0)
@@ -100,7 +105,17 @@ def tune_xgb(X_train: np.ndarray, y_train: np.ndarray, scale_pos_weight: float,
              n_trials: int = 30, max_tune_rows: int = 2_000_000,
              base_margin: np.ndarray | None = None,
              groups: np.ndarray | None = None) -> dict:
-    """Optuna search → best XGBoost params (maximizing 5-fold CV AUROC).
+    """Optuna search → best XGBoost params (minimizing 5-fold CV log loss).
+
+    Selection is on log loss, not AUROC. AUROC only scores the ranking, so it was
+    indifferent to the deep, stay-memorizing trees that left the daily models
+    underpredicting out of sample; log loss scores the probabilities themselves,
+    so a miscalibrated configuration loses. Each trial is scored at its final
+    boosting round (``n_estimators``), the model the caller will actually fit,
+    not at the best round along the way. The search space caps ``max_depth`` at
+    ``MAX_DEPTH_CAP`` and asks for larger leaves (``min_child_weight`` 5–50) for
+    the same reason: daily tasks repeat a stay up to 30 times, and deep trees
+    with tiny leaves memorize stays.
 
     Folds are grouped by ``groups`` (the stitched-encounter id per row) so no
     stay is in both the training and the validation fold — see encounter_folds.
@@ -148,22 +163,23 @@ def tune_xgb(X_train: np.ndarray, y_train: np.ndarray, scale_pos_weight: float,
         n_estimators = trial.suggest_int("n_estimators", 100, 600)
         params = {
             "objective": "binary:logistic",
-            "eval_metric": "auc",
+            "eval_metric": "logloss",
             "tree_method": "hist",
             "scale_pos_weight": scale_pos_weight,
-            "max_depth": trial.suggest_int("max_depth", 3, 10),
+            "max_depth": trial.suggest_int("max_depth", 3, MAX_DEPTH_CAP),
             "learning_rate": trial.suggest_float("learning_rate", 1e-3, 0.3, log=True),
             "subsample": trial.suggest_float("subsample", 0.5, 1.0),
             "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
-            "min_child_weight": trial.suggest_float("min_child_weight", 1.0, 10.0),
+            "min_child_weight": trial.suggest_float("min_child_weight", 5.0, 50.0,
+                                                    log=True),
             "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 10.0, log=True),
             "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 10.0, log=True),
         }
         cv = xgb.cv(params, dtrain, num_boost_round=n_estimators, folds=folds,
-                    metrics=("auc",), seed=0)
-        return float(cv["test-auc-mean"].max())
+                    metrics=("logloss",), seed=0)
+        return float(cv["test-logloss-mean"].iloc[-1])
 
-    study = optuna.create_study(direction="maximize",
+    study = optuna.create_study(direction="minimize",
                                 sampler=optuna.samplers.TPESampler(seed=0))
     study.optimize(objective, n_trials=n_trials, show_progress_bar=True)
     return dict(study.best_params)

@@ -68,12 +68,25 @@ FLAIR assigns the split: a temporal 75/25 split by stitched stay (the oldest 75%
 
 ### The Snapshot
 
-The snapshot freezes your stay IDs and stores reference hashes, so a rerun can prove it used the same cohort. It is controlled by the config, not by flags:
+The first `prepare` creates a snapshot folder: a frozen record of which patients and stays are in the benchmark. Every later run reuses it, so it uses exactly the same patients split the same way. If the data or code has changed, the fingerprints won't match and FLAIR warns you.
 
-- `use_snapshot: no` creates a new snapshot at `snapshot_path`. If one already exists there, the run stops. FLAIR never deletes a snapshot.
-- `use_snapshot: yes` reuses the snapshot at `snapshot_path`. If there is none, the run stops.
+| File in the snapshot folder | What it is |
+|---|---|
+| `encounter_index.parquet` | The list of stays: which admissions were combined into one stay. Frozen, never rebuilt |
+| `hashes.json` | A fingerprint of each task's cohort (all rows, train rows, test rows) |
+| `cohort_scores.parquet` | SOFA, Charlson and Elixhauser scores for Table 1, saved because they are slow to compute |
 
-After the first `prepare`, set `use_snapshot: yes`. Keep the snapshot folder; it holds stay IDs, so never upload it.
+Two config keys control it, and they work together:
+
+| Key | Meaning |
+|---|---|
+| `snapshot_path` | Where the snapshot folder is. It can be anywhere at your site |
+| `use_snapshot: no` | Create a new snapshot at `snapshot_path`. If one is already there, the run stops instead of overwriting it |
+| `use_snapshot: yes` | Reuse the snapshot at `snapshot_path`. If there isn't one, the run stops |
+
+**Rule of thumb:** use `no` once, for the first `prepare`, then switch to `yes` for every later run. If you leave it at `no`, the next run stops with `Snapshot exists`. FLAIR never deletes a snapshot. To start over from scratch, delete the folder (or point `snapshot_path` at a new one) and set `use_snapshot: no` again.
+
+Keep the snapshot folder for as long as the study runs. It holds stay IDs, so never upload it.
 
 ### Step 5: External Validation
 
@@ -115,7 +128,11 @@ mimic_baseline_models/     # the bundle you were sent
 | `vitals`, `labs`, `respiratory_support`, `patient_assessments` |
 | `medication_admin_continuous`, `medication_admin_intermittent` |
 
-Files are named `clif_<table>.parquet` or `clif_<table>.csv`. `hospital_diagnosis` is optional and enriches Table 1 when present.
+Files are named `clif_<table>.parquet` or `clif_<table>.csv`. Category values must be CLIF 2.1 names; a CLIF 3.0 extract is refused.
+
+`respiratory_support` must have the `tracheostomy` column (0/1), because it is the only way a tracheostomy is identified.
+
+Optional table: `hospital_diagnosis`, which enriches Table 1.
 
 ## Tasks
 
@@ -123,8 +140,8 @@ Files are named `clif_<table>.parquet` or `clif_<table>.csv`. `hospital_diagnosi
 |---|---|
 | `icu_daily_mortality` | ICU daily in-hospital mortality |
 | `icu_daily_ltach` | ICU daily LTACH discharge |
-| `extubation_failure_24h` | Reintubation within 24 hours of the first extubation |
-| `icu_readmission` | Unplanned ICU readmission (a later ICU stay after at least one ward stay) |
+| `extubation_failure_24h` | Reintubation within 24 hours of the first planned extubation (deaths within 24 hours without reintubation are excluded) |
+| `icu_readmission` | ICU readmission or in-hospital death after the first ICU stay, in patients transferred from the ICU to a ward |
 
 To run a single task, add the same `--task NAME` to both `prepare` and `external-validation`.
 
@@ -213,7 +230,9 @@ uv run flair-baseline featurize     --flair-config config/flair_config_mimic.yam
 ./run_mimic_train.sh
 ```
 
-MIMIC uses a fixed 75/25 split instead of a temporal one. The training script runs `local-training` for every task, smallest first, and resumes from stamps in `.mimic_run_stamps/`. Delete that folder to retrain everything. Pass `--no-hpo` for a faster fixed-parameter run or `--hpo-trials N` to change the search budget. For a single task, run `local-training --task NAME` directly.
+HPO (Optuna, 30 trials by default) picks the settings with the lowest cross-validated log loss, so both ranking and calibration count. Tree depth is capped at 6, and folds are grouped by stitched stay.
+
+MIMIC uses a fixed random 75/25 split by patient (no patient is in both arms) instead of a temporal one. The training script runs `local-training` for every task, smallest first, and resumes from stamps in `.mimic_run_stamps/`. Delete that folder to retrain everything. Pass `--no-hpo` for a faster fixed-parameter run or `--hpo-trials N` to change the search budget. For a single task, run `local-training --task NAME` directly.
 
 Send external sites only this bundle:
 
