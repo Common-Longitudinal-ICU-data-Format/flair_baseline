@@ -140,8 +140,8 @@ Optional table: `hospital_diagnosis`, which enriches Table 1.
 |---|---|
 | `icu_daily_mortality` | ICU daily in-hospital mortality |
 | `icu_daily_ltach` | ICU daily LTACH discharge |
-| `extubation_failure_24h` | Reintubation within 24 hours of the first planned extubation (deaths within 24 hours without reintubation are excluded) |
-| `icu_readmission` | ICU readmission or in-hospital death after the first ICU stay, in patients transferred from the ICU to a ward |
+| `extubation_failure_24h` | Reintubation within 24 hours of the first planned extubation. Extubations followed by death or hospital discharge within 24 hours without reintubation are excluded because the outcome cannot be determined. |
+| `icu_readmission` | ICU readmission or in-hospital death after ward transfer following the first ICU stay |
 
 To run a single task, add the same `--task NAME` to both `prepare` and `external-validation`.
 
