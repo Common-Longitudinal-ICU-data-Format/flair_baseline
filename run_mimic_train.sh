@@ -21,10 +21,11 @@ set -u
 # previous hardcoded absolute path broke on every machine but one.
 cd "$(dirname "$0")" || exit 1
 
-CONFIG=config/clif_config_mimic.json
+CONFIG=config/flair_config_mimic.yaml
 if [ ! -f "$CONFIG" ]; then
-  echo "missing $CONFIG — copy config/clif_config.template.json and set your" >&2
-  echo "site name + MIMIC data_directory (see README)." >&2
+  echo "missing $CONFIG — run \`uv run flair init-config --out config\`, rename it" >&2
+  echo "to flair_config_mimic.yaml and set site \"mimic\", data_directory, timezone" >&2
+  echo "and the snapshot keys (see README)." >&2
   exit 1
 fi
 
@@ -41,7 +42,7 @@ for t in $TASKS; do
   echo "===== START $t $(date -u +%FT%TZ) =====" | tee -a "$LOG"
   s=$(date +%s)
   uv run flair-baseline local-training --task "$t" \
-    --clif-config "$CONFIG" --out . --viz "$@" >> "$LOG" 2>&1
+    --flair-config "$CONFIG" "$@" >> "$LOG" 2>&1
   rc=$?
   e=$(date +%s)
   echo "===== END   $t rc=$rc elapsed=$((e-s))s ($(( (e-s)/60 ))m$(( (e-s)%60 ))s) =====" | tee -a "$LOG"

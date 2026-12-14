@@ -5,48 +5,90 @@ benchmark change lands here only when someone rebuilds it. These tests are the
 tripwire for that moment: they fail in seconds on the next incompatible rebuild
 instead of hours into a MIMIC run.
 
-Both cases are regressions we actually hit when the benchmark was reorganized
-into pipeline-stage packages:
+Regressions we actually hit:
 
-  * ``report_mode`` used to come from a ``TASK_POLICY`` dict that was deleted, and
-    returned modes (``landmark``/``peak``) that ``build_report`` now rejects
-    outright with a ValueError.
   * the report bundle consolidated (schema 3 -> 4) and ``discrimination.json``
     stopped existing, so the headline-AUROC reader silently returned None.
+  * the baseline drifted from FLAIR's CLI and clif config (extra config keys,
+    dropped kwargs). It now shells out to `flair`, so the commands it calls and
+    the config `flair init-config` writes are pinned here.
 """
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from flair_baseline.cli import _headline_json, _report_auroc
-from flair_baseline.layout import report_mode
 
-from flair_baseline.config import available_tasks
-from flair_benchmark.constants import REPORT_MODES
+FLAIR = str(Path(sys.executable).parent / "flair")
 
 
 # --------------------------------------------------------------------------- #
-# report_mode must stay inside the benchmark's accepted vocabulary
+# the FLAIR CLI surface the baseline shells out to
 # --------------------------------------------------------------------------- #
-def test_every_task_reports_a_mode_the_benchmark_accepts():
-    """``report_mode`` feeds straight into ``build_report(mode=...)``.
-
-    ``report._resolve_mode`` raises on anything outside REPORT_MODES, so a task
-    whose META drifts out of that set would crash at report time — after the full
-    ETL, featurization and model fit have already been paid for.
-    """
-    tasks = available_tasks()
-    assert tasks, "no tasks discovered — the benchmark task registry is empty"
-    for t in tasks:
-        assert report_mode(t) in REPORT_MODES, (
-            f"task {t!r} reports mode {report_mode(t)!r}, which build_report "
-            f"rejects; accepted: {sorted(REPORT_MODES)}")
+def test_flair_cli_has_the_commands_the_baseline_calls():
+    out = subprocess.run([FLAIR, "--help"], capture_output=True, text=True,
+                         check=True).stdout
+    for cmd in ("load-task", "build-report", "init-config"):
+        assert cmd in out, f"`flair {cmd}` missing — cli._flair calls it"
 
 
-def test_report_mode_falls_back_for_an_unknown_task():
-    """An unresolvable task name must not raise — layout owns the fallback."""
-    assert report_mode("no_such_task_exists") in REPORT_MODES
+@pytest.mark.parametrize("cmd,flags", [
+    ("load-task", ("--flair-config", "--all")),
+    ("build-report", ("--task", "--cohort", "--out")),
+])
+def test_flair_cli_flags_the_baseline_passes(cmd, flags):
+    out = subprocess.run([FLAIR, cmd, "--help"], capture_output=True, text=True,
+                         check=True).stdout
+    for f in flags:
+        assert f in out, f"`flair {cmd}` no longer accepts {f}"
+
+
+def test_init_config_template_is_readable(tmp_path):
+    """The default --flair-config is whatever `flair init-config` writes."""
+    from flair_benchmark.cohort.clif import read_flair_config
+    subprocess.run([FLAIR, "init-config", "--out", str(tmp_path)], check=True,
+                   capture_output=True)
+    cfg = read_flair_config(str(tmp_path / "flair_config.yaml"))
+    assert cfg["site"] and cfg["snapshot_path"] and cfg["use_snapshot"] is False
+
+
+def test_load_task_no_longer_takes_out_or_snapshot_flags():
+    """Output root and snapshot come from flair_config.yaml, not flags."""
+    out = subprocess.run([FLAIR, "load-task", "--help"], capture_output=True, text=True,
+                         check=True).stdout
+    assert "--snapshot" not in out and "--clif-config" not in out
+
+
+def test_build_cohorts_makes_one_load_task_call_for_all_tasks(monkeypatch, tmp_path):
+    """One call so FLAIR builds the snapshot once and keeps every task's hashes."""
+    import polars as pl
+    import yaml
+
+    import flair_baseline.cli as cli
+    from flair_baseline.layout import TaskPaths
+
+    cfg = tmp_path / "flair_config.yaml"
+    cfg.write_text(yaml.safe_dump({
+        "site": "s", "data_directory": "/x", "filetype": "parquet",
+        "timezone": "US/Eastern", "output_directory": str(tmp_path),
+        "use_snapshot": False, "snapshot_path": str(tmp_path / "snap")}))
+    calls = []
+
+    def fake_flair(*args):
+        calls.append(args)
+        for t in ("icu_readmission", "icu_daily_mortality"):
+            p = TaskPaths.make(str(tmp_path), "s", t)
+            p.cohort.parent.mkdir(parents=True, exist_ok=True)
+            pl.DataFrame({"split": ["train", "test"]}).write_parquet(p.cohort)
+
+    monkeypatch.setattr(cli, "_flair", fake_flair)
+    cli._do_build_cohorts(str(cfg), str(tmp_path), ["icu_readmission", "icu_daily_mortality"])
+    assert calls == [("load-task", "icu_readmission", "icu_daily_mortality",
+                      "--flair-config", str(cfg))]
 
 
 # --------------------------------------------------------------------------- #
@@ -106,16 +148,13 @@ def test_report_auroc_does_not_read_the_deleted_discrimination_json(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# a plotting failure must not discard a finished run
+# mode detection and the AUROC reader share one filename map
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("mode,filename", [("episodic", "overall.json"),
                                            ("continuous", "landmark.json")])
 def test_headline_json_matches_the_auroc_reader(tmp_path, mode, filename):
-    """The viz-tolerance check and the AUROC reader must agree on the filename.
-
-    If they drift, a viz failure either aborts a good run or masks a genuinely
-    missing report.
-    """
+    """_report detects the mode from the file FLAIR wrote; the AUROC reader must
+    agree on that filename or the headline silently reads None."""
     assert _headline_json(tmp_path, mode).name == filename
     (tmp_path / filename).write_text(json.dumps(
         {"discrimination": {"auroc": 0.5}, "pooled": {"auroc": 0.5}}))

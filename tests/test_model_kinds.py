@@ -23,7 +23,7 @@ from flair_baseline.layout import (
     TaskPaths,
     resolve_shipped_model,
 )
-from flair_baseline.train import train_and_score, tune_xgb
+from flair_baseline.train import MAX_DEPTH_CAP, train_and_score, tune_xgb
 
 TASK = "extubation_failure_24h"
 LABEL = "label"
@@ -52,6 +52,17 @@ def test_per_data_artifacts_have_no_kind(tmp_path):
     p = TaskPaths.make(tmp_path, "siteb", TASK)
     for path in (p.cohort, p.features, p.codes, p.table1):
         assert not any(k in path.parts for k in KINDS), path
+
+
+def test_outputs_live_in_flairs_folders(tmp_path):
+    """FLAIR's load-task owns the PHI / non-PHI roots; baseline writes inside them."""
+    from flair_baseline.layout import SitePaths
+    p = TaskPaths.make(tmp_path, "Site B", TASK)
+    assert p.cohort == tmp_path / "site_b_flair_phi" / TASK / "cohort.parquet"
+    assert p.table1 == tmp_path / "site_b_flair_non_phi_for_upload" / TASK / "table1.json"
+    assert p.model(KIND_LOCAL).parts[-4] == "site_b_baseline_models"
+    sp = SitePaths.make(tmp_path, "Site B")
+    assert sp.meds_dir == tmp_path / "site_b_flair_phi" / "_shared" / "MEDS"
 
 
 def test_unknown_kind_is_rejected(tmp_path):
@@ -183,3 +194,62 @@ def test_tune_xgb_accepts_a_base_margin(tmp_path):
 
     best = tune_xgb(X[train], y, 1.0, n_trials=2, base_margin=margin)
     assert {"n_estimators", "max_depth", "learning_rate"} <= set(best)
+
+
+def test_hpo_folds_never_split_an_encounter():
+    """Daily tasks have many rows per stay: the HPO folds must keep each stitched
+    encounter entirely in train or entirely in validation (row-level folds leak)."""
+    from flair_baseline.train import _sample_encounters, encounter_folds
+
+    rng = np.random.default_rng(0)
+    groups = np.repeat([f"e{i}" for i in range(60)], rng.integers(1, 8, 60))
+    stay_label = {g: int(i % 4 == 0) for i, g in enumerate(dict.fromkeys(groups))}
+    y = np.array([stay_label[g] for g in groups])
+    folds = encounter_folds(y, groups, 5)
+    assert len(folds) == 5
+    for tr, va in folds:
+        assert not set(groups[tr]) & set(groups[va])
+        assert y[va].min() == 0 and y[va].max() == 1        # still stratified
+
+    idx = _sample_encounters(groups, max_rows=50)
+    kept = set(groups[idx])
+    assert len(idx) <= 50
+    for g in kept:                                          # whole encounters only
+        assert (groups[idx] == g).sum() == (groups == g).sum()
+
+
+def test_tune_xgb_runs_with_encounter_groups():
+    rng = np.random.default_rng(1)
+    groups = np.repeat(np.arange(80), 3)
+    y = np.repeat(rng.integers(0, 2, 80), 3)
+    X = rng.normal(size=(len(y), 4)) + y[:, None]
+    best = tune_xgb(X, y, 1.0, n_trials=2, groups=groups)
+    assert "max_depth" in best and "n_estimators" in best
+
+
+def test_hpo_selects_on_log_loss_within_the_depth_cap(monkeypatch):
+    """HPO scores probabilities (log loss at the final round), not ranking alone,
+    and never searches past MAX_DEPTH_CAP or below min_child_weight 5."""
+    import flair_baseline.train as tr
+
+    seen = []
+    real_cv = tr.xgb.cv
+
+    def spy(params, dtrain, **kw):
+        seen.append((params, kw))
+        return real_cv(params, dtrain, **kw)
+
+    monkeypatch.setattr(tr.xgb, "cv", spy)
+    rng = np.random.default_rng(2)
+    groups = np.repeat(np.arange(80), 3)
+    y = np.repeat(rng.integers(0, 2, 80), 3)
+    X = rng.normal(size=(len(y), 4)) + y[:, None]
+    best = tune_xgb(X, y, 1.0, n_trials=6, groups=groups)
+
+    assert seen
+    for params, kw in seen:
+        assert params["eval_metric"] == "logloss"
+        assert tuple(kw["metrics"]) == ("logloss",)
+        assert 3 <= params["max_depth"] <= MAX_DEPTH_CAP
+        assert params["min_child_weight"] >= 5.0
+    assert best["max_depth"] <= MAX_DEPTH_CAP

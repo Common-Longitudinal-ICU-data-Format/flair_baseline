@@ -6,9 +6,9 @@ Locks the contract that replaced count-only featurization:
   * ROLE_COUNT (medications) emits an event count whose value ignores the dose, and
     "never given" is a genuine 0;
   * ROLE_ONEHOT (RESP device/mode) emits 0/1 presence, never a count;
-  * the point-in-time filter follows the FLAIR leakage rule — inclusive: an event
-    exactly at feature_cutoff_dttm (default prediction_dttm) is used, one after it is
-    invisible to every statistic.
+  * the point-in-time filter follows the FLAIR rule — prediction time is the data
+    boundary, inclusive: an event exactly at prediction_dttm is used, one after it is
+    invisible to every statistic (and to time_since_first).
 """
 from __future__ import annotations
 
@@ -179,26 +179,41 @@ _BOUNDARY_EVENTS = pl.DataFrame({
 })
 
 
-def test_event_at_cutoff_is_included():
-    """FLAIR leakage rule is time <= cutoff: the boundary sample counts, +1s does not."""
+def test_event_at_prediction_time_is_included():
+    """FLAIR rule is time <= prediction_dttm: the boundary sample counts, +1s does not."""
     X, ids, names = count_features(_BOUNDARY_EVENTS, _boundary_cohort(), "label")
     col = {n: i for i, n in enumerate(names)}
     assert X[0, col[f"{_LACTATE}::min"]] == np.float32(1.0)
     assert X[0, col[f"{_LACTATE}::max"]] == np.float32(3.0)
 
 
-def test_feature_cutoff_dttm_overrides_prediction_dttm():
-    """An earlier feature_cutoff_dttm hides events between it and prediction_dttm."""
+def test_only_prediction_dttm_bounds_the_features():
+    """A stray feature_cutoff_dttm column (old cohorts) is ignored: prediction_dttm
+    is the only boundary."""
     cohort = _boundary_cohort(feature_cutoff_dttm=[datetime(2020, 1, 1, 12)])
     X, ids, names = count_features(_BOUNDARY_EVENTS, cohort, "label")
     col = {n: i for i, n in enumerate(names)}
-    for s in STATS:
-        assert X[0, col[f"{_LACTATE}::{s}"]] == np.float32(1.0)
-
-
-def test_null_feature_cutoff_falls_back_to_prediction_dttm():
-    cohort = _boundary_cohort(
-        feature_cutoff_dttm=pl.Series([None], dtype=pl.Datetime("us")))
-    X, ids, names = count_features(_BOUNDARY_EVENTS, cohort, "label")
-    col = {n: i for i, n in enumerate(names)}
     assert X[0, col[f"{_LACTATE}::max"]] == np.float32(3.0)
+
+
+def test_time_since_first_never_looks_past_prediction_time():
+    """time_since_first is measured from the first event AT OR BEFORE prediction
+    time; an encounter whose events all come later gets 0, not a negative or a
+    value derived from future events."""
+    from flair_baseline.featurize import compute_counts
+
+    cohort = pl.DataFrame({
+        "prediction_id": ["pA", "pB"], "hospitalization_join_id": ["A", "B"],
+        "prediction_dttm": [datetime(2020, 1, 2), datetime(2020, 1, 2)],
+        "split": ["train", "train"], "label": [1, 0],
+    })
+    events = pl.DataFrame({
+        "hospitalization_join_id": ["A", "A", "B"],
+        "time": [datetime(2020, 1, 1, 12), datetime(2020, 1, 3),
+                 datetime(2020, 1, 5)],                 # B: only after prediction
+        "code": ["LAB//lactate//mmol/l"] * 3,
+        "numeric_value": [1.0, 2.0, 3.0],
+    })
+    counts = compute_counts(events, cohort)
+    tsf = dict(zip(counts.prediction_ids, counts.time_since_first.tolist()))
+    assert tsf == {"pA": 12.0, "pB": 0.0}
